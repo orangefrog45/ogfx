@@ -16,6 +16,40 @@ uint32_t ogfx::FindMemoryType(uint32_t type_filter, vk::MemoryPropertyFlags prop
     return 0;
 }
 
+void ogfx::SetDefaultDrawState(vk::CommandBuffer cmd, vk::Extent2D extent,
+                               uint32_t colour_attachment_count) {
+    const vk::Viewport viewport{0.0f, 0.0f, (float)extent.width, (float)extent.height, 0.0f, 1.0f};
+    cmd.setViewportWithCount(viewport);
+    cmd.setScissorWithCount(vk::Rect2D{{0, 0}, extent});
+    cmd.setRasterizerDiscardEnable(false);
+    cmd.setVertexInputEXT(nullptr, nullptr);
+    cmd.setPrimitiveTopology(vk::PrimitiveTopology::eTriangleList);
+    cmd.setPrimitiveRestartEnable(false);
+    cmd.setPolygonModeEXT(vk::PolygonMode::eFill);
+    cmd.setRasterizationSamplesEXT(vk::SampleCountFlagBits::e1);
+    const vk::SampleMask sample_mask = 0xffffffff;
+    cmd.setSampleMaskEXT(vk::SampleCountFlagBits::e1, &sample_mask);
+    cmd.setAlphaToCoverageEnableEXT(false);
+    cmd.setCullMode(vk::CullModeFlagBits::eNone);
+    cmd.setFrontFace(vk::FrontFace::eCounterClockwise);
+    cmd.setDepthTestEnable(false);
+    cmd.setDepthWriteEnable(false);
+    cmd.setDepthCompareOp(vk::CompareOp::eGreater);
+    cmd.setDepthBiasEnable(false);
+    cmd.setDepthBoundsTestEnable(false);
+    cmd.setStencilTestEnable(false);
+
+    if (colour_attachment_count == 0)
+        return;
+    const std::vector<vk::Bool32> blend_enables(colour_attachment_count, false);
+    cmd.setColorBlendEnableEXT(0, blend_enables);
+    const std::vector<vk::ColorComponentFlags> write_masks(
+        colour_attachment_count,
+        vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
+    cmd.setColorWriteMaskEXT(0, write_masks);
+}
+
 void ogfx::CopyBufferToImage(vk::Buffer buffer, vk::Image image, uint32_t width, uint32_t height) {
     auto cmd_buf = BeginSingleTimeCommands();
 

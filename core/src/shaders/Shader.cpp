@@ -1,6 +1,7 @@
 #include "ogfx/shaders/Shader.h"
 #include "ogfx/pch.h"
 
+#include "ogfx/resources/BindlessDescriptors.h"
 #include "otl/Files.h"
 
 using namespace ogfx;
@@ -12,7 +13,7 @@ Shader::~Shader() {
         device.destroyShaderEXT(shader);
     }
 
-    for (auto layout : m_set_layouts) {
+    for (auto layout : m_owned_set_layouts) {
         device.destroyDescriptorSetLayout(layout);
     }
 }
@@ -42,9 +43,6 @@ Shader& Shader::AddStage(vk::ShaderStageFlagBits shader_stage_flags,
 
     OGFX_ASSERT(spv.size() % 4 == 0);
 
-    if (!m_pipeline_layout)
-        ReflectPipelineLayout(spv);
-
     vk::ShaderCreateInfoEXT& shader_create_info =
         m_shader_create_infos.emplace_back();
     shader_create_info.stage = shader_stage_flags;
@@ -54,12 +52,6 @@ Shader& Shader::AddStage(vk::ShaderStageFlagBits shader_stage_flags,
     // Shader objects are created unlinked, so a vertex shader must declare what may follow it
     if (shader_stage_flags == vk::ShaderStageFlagBits::eVertex)
         shader_create_info.nextStage = vk::ShaderStageFlagBits::eFragment;
-    shader_create_info.setLayoutCount = (uint32_t)m_set_layouts.size();
-    shader_create_info.pSetLayouts = m_set_layouts.data();
-    shader_create_info.pushConstantRangeCount =
-        (uint32_t)m_push_constant_ranges.size();
-    shader_create_info.pPushConstantRanges = m_push_constant_ranges.data();
-
     m_shader_stages.emplace_back(shader_stage_flags);
     m_entry_points.emplace_back(std::move(entry_point));
     return *this;
@@ -92,12 +84,32 @@ void Shader::Bind(vk::CommandBuffer& cmd) {
     cmd.bindShadersEXT((uint32_t)m_shaders.size(),
                        m_shader_stages.data(),
                        m_shaders.data());
+
+    if (m_uses_bindless) {
+        const bool compute = std::ranges::contains(m_shader_stages,
+                                                   vk::ShaderStageFlagBits::eCompute);
+        BindlessDescriptors::Bind(cmd, compute
+                                           ? vk::PipelineBindPoint::eCompute
+                                           : vk::PipelineBindPoint::eGraphics,
+                                  *m_pipeline_layout);
+    }
 }
 
 void Shader::Build() {
+    ReflectedSets sets;
+    for (const std::vector<char>& spv : m_spv_storage)
+        Reflect(spv, sets);
+    CreatePipelineLayout(sets);
+
     // Set here as m_entry_points may have reallocated since each stage was added
-    for (size_t i = 0; i < m_shader_create_infos.size(); i++)
-        m_shader_create_infos[i].pName = m_entry_points[i].c_str();
+    for (size_t i = 0; i < m_shader_create_infos.size(); i++) {
+        vk::ShaderCreateInfoEXT& info = m_shader_create_infos[i];
+        info.pName = m_entry_points[i].c_str();
+        info.setLayoutCount = (uint32_t)m_set_layouts.size();
+        info.pSetLayouts = m_set_layouts.data();
+        info.pushConstantRangeCount = (uint32_t)m_push_constant_ranges.size();
+        info.pPushConstantRanges = m_push_constant_ranges.data();
+    }
 
     m_shaders.resize(m_shader_create_infos.size());
     OGFX_VK_CHECK(VkContext::GetLogicalDevice().device.createShadersEXT(
@@ -109,22 +121,11 @@ void Shader::Build() {
     m_entry_points.clear();
 }
 
-void Shader::ReflectPipelineLayout(std::span<char> spv) {
-    if (m_pipeline_layout)
-        return;
-
+void Shader::Reflect(std::span<const char> spv, ReflectedSets& sets) {
     spirv_cross::Compiler compiler{
         reinterpret_cast<const uint32_t*>(spv.data()),
         spv.size() / 4
     };
-    struct DescriptorSetLayout {
-        uint32_t set;
-        vk::DescriptorSetLayoutCreateFlags flags =
-            vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor;
-        std::vector<vk::DescriptorSetLayoutBinding> bindings;
-    };
-
-    std::unordered_map<uint32_t, DescriptorSetLayout> sets;
 
     auto add_bindings = [&](const auto& resource_list, vk::DescriptorType type,
                             vk::ShaderStageFlags stages = vk::ShaderStageFlagBits::eAll) {
@@ -134,11 +135,16 @@ void Shader::ReflectPipelineLayout(std::span<char> spv) {
             uint32_t binding_idx =
                 compiler.get_decoration(resource.id, spv::DecorationBinding);
 
-            // Entry points in the same module can share resources
+            if (set == BindlessDescriptors::SET) {
+                m_uses_bindless = true;
+                continue;
+            }
+
+            // Entry points and stages can share resources
             if (HasBinding(set, binding_idx))
                 continue;
 
-            vk::DescriptorSetLayoutBinding& binding = sets[set].bindings.emplace_back();
+            vk::DescriptorSetLayoutBinding& binding = sets[set].emplace_back();
             binding.binding = binding_idx;
             m_bindings.emplace_back(set, binding.binding);
             binding.descriptorType = type;
@@ -156,6 +162,10 @@ void Shader::ReflectPipelineLayout(std::span<char> spv) {
         add_bindings(resources.uniform_buffers, vk::DescriptorType::eUniformBuffer);
         add_bindings(resources.storage_buffers, vk::DescriptorType::eStorageBuffer);
         add_bindings(resources.separate_images, vk::DescriptorType::eSampledImage);
+        add_bindings(resources.sampled_images, vk::DescriptorType::eCombinedImageSampler);
+        add_bindings(resources.separate_samplers, vk::DescriptorType::eSampler);
+        add_bindings(resources.acceleration_structures,
+                     vk::DescriptorType::eAccelerationStructureKHR);
         // Input attachments are only valid in fragment shaders
         add_bindings(resources.subpass_inputs, vk::DescriptorType::eInputAttachment,
                      vk::ShaderStageFlagBits::eFragment);
@@ -180,19 +190,32 @@ void Shader::ReflectPipelineLayout(std::span<char> spv) {
                 vk::ShaderStageFlagBits::eAll; // TODO: Make this more specific
         }
     }
+}
 
-    m_set_layouts.resize(sets.size());
+void Shader::CreatePipelineLayout(const ReflectedSets& sets) {
+    uint32_t set_count = m_uses_bindless ? BindlessDescriptors::SET + 1 : 0;
+    for (uint32_t set : sets | std::views::keys)
+        set_count = std::max(set_count, set + 1);
 
-    uint32_t idx = 0;
-    for (const auto& set : sets | std::views::values) {
+    // Pipeline layouts index sets by position, so gaps get empty layouts
+    m_set_layouts.resize(set_count);
+    for (uint32_t set = 0; set < set_count; set++) {
+        if (m_uses_bindless && set == BindlessDescriptors::SET) {
+            m_set_layouts[set] = BindlessDescriptors::GetLayout();
+            continue;
+        }
+
         vk::DescriptorSetLayoutCreateInfo info{};
-        info.bindingCount = (uint32_t)set.bindings.size();
-        info.pBindings = set.bindings.data();
-        info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor;
+        if (auto it = sets.find(set); it != sets.end()) {
+            info.bindingCount = (uint32_t)it->second.size();
+            info.pBindings = it->second.data();
+            info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor;
+        }
 
         OGFX_VK_CHECK(
             ogfx::VkContext::GetLogicalDevice().device.createDescriptorSetLayout(
-                &info, nullptr, &m_set_layouts[idx++]));
+                &info, nullptr, &m_set_layouts[set]));
+        m_owned_set_layouts.push_back(m_set_layouts[set]);
     }
 
     vk::PipelineLayoutCreateInfo pipeline_layout_create_info{};

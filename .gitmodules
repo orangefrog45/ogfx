@@ -26,3 +26,6 @@
 [submodule "extern/otl"]
 	path = extern/otl
 	url = https://github.com/orangefrog45/otl
+[submodule "extern/msdfgen"]
+	path = extern/msdfgen
+	url = https://github.com/Chlumsky/msdfgen

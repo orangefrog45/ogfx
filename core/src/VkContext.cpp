@@ -4,6 +4,10 @@
 #include "ogfx/VkContext.h"
 #include "ogfx/multithreading/JobSystem.h"
 
+#include <algorithm>
+#include <array>
+#include <string_view>
+
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
 using namespace ogfx;
@@ -13,6 +17,12 @@ VulkanDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
                     VkDebugUtilsMessageTypeFlagsEXT messageType,
                     const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
                     [[maybe_unused]] void* pUserData) {
+    // Depth only passes, such as shadow maps, discard the colour their shaders write on purpose by
+    // leaving the colour attachments null
+    constexpr std::string_view IGNORED_ID = "Undefined-Value-ShaderOutputNotConsumed-DynamicRendering";
+    if (pCallbackData->pMessageIdName && pCallbackData->pMessageIdName == IGNORED_ID)
+        return VK_FALSE;
+
     std::string type;
     if (messageType & VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT)
         type = "GENERAL";
@@ -21,8 +31,9 @@ VulkanDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
     else if (messageType & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)
         type = "PERFORMANCE";
 
-    std::string message =
-        std::format("[VK][{}]: {}", type, pCallbackData->pMessage);
+    std::string message = std::format("[VK][{}][{}]: {}", type,
+                                      pCallbackData->pMessageIdName ? pCallbackData->pMessageIdName : "",
+                                      pCallbackData->pMessage);
 
     if (messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT) {
         log::Trace(message);
@@ -51,6 +62,14 @@ void VkContext::IPickPhysicalDevice(std::optional<vk::SurfaceKHR> surface) {
     features12.bufferDeviceAddress = true;
     features12.descriptorIndexing = true;
     features12.timelineSemaphore = true;
+    // Buffer references to tightly packed structs, such as Canvas quads and vec3 arrays
+    features12.scalarBlockLayout = true;
+    // BindlessDescriptors
+    features12.runtimeDescriptorArray = true;
+    features12.descriptorBindingPartiallyBound = true;
+    features12.descriptorBindingSampledImageUpdateAfterBind = true;
+    features12.descriptorBindingUpdateUnusedWhilePending = true;
+    features12.shaderSampledImageArrayNonUniformIndexing = true;
 
     VkPhysicalDeviceVulkan14Features features14{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES
@@ -60,12 +79,19 @@ void VkContext::IPickPhysicalDevice(std::optional<vk::SurfaceKHR> surface) {
     features14.hostImageCopy = true;
     features14.pushDescriptor = true;
 
+    VkPhysicalDeviceFeatures core_features{};
+    // Fragment shaders writing storage images, such as the fractal's hit distances
+    core_features.fragmentStoresAndAtomics = true;
+    // Storage images in formats such as rg16f
+    core_features.shaderStorageImageExtendedFormats = true;
+
     vkb::PhysicalDeviceSelector selector{m_vkb_instance};
 
     vk::PhysicalDeviceShaderObjectFeaturesEXT shader_object_features{};
     shader_object_features.shaderObject = true;
 
     selector.set_minimum_version(1, 4)
+            .set_required_features(core_features)
             .set_required_features_13(features)
             .set_required_features_12(features12)
             .set_required_features_14(features14)
@@ -88,6 +114,52 @@ void VkContext::IPickPhysicalDevice(std::optional<vk::SurfaceKHR> surface) {
     VkPhysicalDeviceFeatures optional_features{};
     optional_features.samplerAnisotropy = true;
     m_physical_device.vkb_device.enable_features_if_present(optional_features);
+
+    VkPhysicalDeviceFeatures wireframe_features{};
+    wireframe_features.fillModeNonSolid = true;
+    m_physical_device.supports_wireframe =
+        m_physical_device.vkb_device.enable_features_if_present(wireframe_features);
+
+    auto& vkb_device = m_physical_device.vkb_device;
+
+    // Third party shaders (such as AMD FSR's) pick 16-bit variants that use these whenever the GPU
+    // supports them
+    VkPhysicalDeviceFeatures int16_features{};
+    int16_features.shaderInt16 = true;
+    vkb_device.enable_features_if_present(int16_features);
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivative_features{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
+    };
+    derivative_features.computeDerivativeGroupLinear = true;
+    if (vkb_device.is_extension_present(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) &&
+        vkb_device.enable_extension_features_if_present(derivative_features))
+        vkb_device.enable_extension_if_present(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+    };
+    acceleration_structure_features.accelerationStructure = true;
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+    };
+    ray_query_features.rayQuery = true;
+
+    constexpr std::array ray_query_extensions{
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+    };
+    m_physical_device.supports_ray_query =
+        std::ranges::all_of(ray_query_extensions, [&](const char* p_name) {
+            return vkb_device.is_extension_present(p_name);
+        }) &&
+        vkb_device.enable_extension_features_if_present(acceleration_structure_features) &&
+        vkb_device.enable_extension_features_if_present(ray_query_features);
+    if (m_physical_device.supports_ray_query) {
+        for (const char* p_name : ray_query_extensions)
+            vkb_device.enable_extension_if_present(p_name);
+    }
+    log::Info("Ray queries {}", m_physical_device.supports_ray_query ? "supported" : "unsupported");
 }
 
 void VkContext::ICreateLogicalDevice() {
@@ -133,7 +205,10 @@ void VkContext::CreateCommandPools() {
 }
 
 void VkContext::ICreateInstance(const char* app_name) {
-    OGFX_VK_CHECK(volkInitialize());
+    if (m_loader_override)
+        volkInitializeCustom(m_loader_override);
+    else
+        OGFX_VK_CHECK(volkInitialize());
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
     std::vector<const char*> extensions = {
         VK_KHR_SURFACE_EXTENSION_NAME,
@@ -150,7 +225,7 @@ void VkContext::ICreateInstance(const char* app_name) {
         VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME
     };
 
-    vkb::InstanceBuilder builder;
+    vkb::InstanceBuilder builder = m_loader_override ? vkb::InstanceBuilder{m_loader_override} : vkb::InstanceBuilder{};
 
     auto inst_ret = builder.set_app_name(app_name)
                            .request_validation_layers(true)

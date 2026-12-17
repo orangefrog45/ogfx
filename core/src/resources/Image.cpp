@@ -12,9 +12,9 @@ void Image2D::CreateSampler() {
     vk::SamplerCreateInfo sampler_info{};
     sampler_info.magFilter = vk::Filter::eLinear;
     sampler_info.minFilter = vk::Filter::eLinear;
-    sampler_info.addressModeU = vk::SamplerAddressMode::eRepeat;
-    sampler_info.addressModeV = vk::SamplerAddressMode::eRepeat;
-    sampler_info.addressModeW = vk::SamplerAddressMode::eRepeat;
+    sampler_info.addressModeU = m_spec.address_mode;
+    sampler_info.addressModeV = m_spec.address_mode;
+    sampler_info.addressModeW = m_spec.address_mode;
     const auto& physical_device = VkContext::GetPhysicalDevice().vkb_device;
     sampler_info.anisotropyEnable = physical_device.features.samplerAnisotropy;
     sampler_info.maxAnisotropy = physical_device.features.samplerAnisotropy
@@ -111,12 +111,12 @@ void Image2D::BlitTo(Image2D& dst, unsigned dst_mip, unsigned src_mip,
 void Image2D::CreateImage(VmaAllocationCreateFlags flags) {
     if (m_owns_image) {
         vk::ImageCreateInfo image_info{};
-        image_info.imageType = vk::ImageType::e2D;
+        image_info.imageType = m_spec.Is3D() ? vk::ImageType::e3D : vk::ImageType::e2D;
         image_info.extent.width = m_spec.size.x;
         image_info.extent.height = m_spec.size.y;
-        image_info.extent.depth = 1;
+        image_info.extent.depth = m_spec.depth;
         image_info.mipLevels = m_spec.mip_levels;
-        image_info.arrayLayers = 1;
+        image_info.arrayLayers = m_spec.array_layers;
         image_info.format = m_spec.format;
         image_info.tiling = m_spec.tiling;
         image_info.initialLayout = vk::ImageLayout::eUndefined;
@@ -151,7 +151,7 @@ void Image2D::CreateExternalSharedImage(VmaAllocationCreateFlags flags) {
     image_info.extent.height = m_spec.size.y;
     image_info.extent.depth = 1;
     image_info.mipLevels = m_spec.mip_levels;
-    image_info.arrayLayers = 1;
+    image_info.arrayLayers = m_spec.array_layers;
     image_info.format = m_spec.format;
     image_info.tiling = m_spec.tiling;
     image_info.initialLayout = vk::ImageLayout::eUndefined;
@@ -213,6 +213,70 @@ void Image2D::GenerateMipmaps(vk::ImageLayout start_layout) {
     EndSingleTimeCommands(*cmd);
 }
 
+void Image2D::RecordMipmaps(vk::CommandBuffer cmd, vk::ImageLayout mip0_layout,
+                            vk::AccessFlags mip0_access, vk::PipelineStageFlags mip0_stage,
+                            vk::ImageLayout final_layout, vk::AccessFlags final_access,
+                            vk::PipelineStageFlags final_stage) {
+    const uint32_t mips = m_spec.mip_levels;
+    if (mips <= 1) {
+        TransitionImageLayout(mip0_layout, final_layout, mip0_access, final_access, mip0_stage,
+                              final_stage, cmd);
+        return;
+    }
+
+    TransitionImageLayout(mip0_layout, vk::ImageLayout::eTransferSrcOptimal, mip0_access,
+                          vk::AccessFlagBits::eTransferRead, mip0_stage,
+                          vk::PipelineStageFlagBits::eTransfer, cmd, 0, 1);
+    // Earlier reads of the lower mips, such as last frame's sampling, finish before they're
+    // overwritten
+    TransitionImageLayout(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+                          vk::AccessFlagBits::eNone, vk::AccessFlagBits::eTransferWrite,
+                          vk::PipelineStageFlagBits::eAllCommands,
+                          vk::PipelineStageFlagBits::eTransfer, cmd, 1, mips - 1);
+
+    vk::Offset3D size{(int32_t)m_spec.size.x, (int32_t)m_spec.size.y, 1};
+    for (uint32_t mip = 1; mip < mips; mip++) {
+        vk::ImageBlit blit{};
+        blit.srcSubresource = {m_spec.aspect_flags, mip - 1, 0, 1};
+        blit.srcOffsets[1] = size;
+        size.x = std::max(size.x / 2, 1);
+        size.y = std::max(size.y / 2, 1);
+        blit.dstSubresource = {m_spec.aspect_flags, mip, 0, 1};
+        blit.dstOffsets[1] = size;
+        cmd.blitImage(m_image, vk::ImageLayout::eTransferSrcOptimal, m_image,
+                      vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+
+        TransitionImageLayout(vk::ImageLayout::eTransferDstOptimal,
+                              vk::ImageLayout::eTransferSrcOptimal,
+                              vk::AccessFlagBits::eTransferWrite,
+                              vk::AccessFlagBits::eTransferRead,
+                              vk::PipelineStageFlagBits::eTransfer,
+                              vk::PipelineStageFlagBits::eTransfer, cmd, mip, 1);
+    }
+
+    TransitionImageLayout(vk::ImageLayout::eTransferSrcOptimal, final_layout,
+                          vk::AccessFlagBits::eTransferWrite, final_access,
+                          vk::PipelineStageFlagBits::eTransfer, final_stage, cmd, 0, mips);
+}
+
+vk::UniqueImageView Image2D::CreateMipView(uint32_t mip) const {
+    vk::ImageViewCreateInfo info{};
+    info.image = m_image;
+    info.viewType = vk::ImageViewType::e2D;
+    info.format = m_spec.format;
+    info.subresourceRange = vk::ImageSubresourceRange{m_spec.aspect_flags, mip, 1, 0, 1};
+    return VkContext::GetLogicalDevice().device.createImageViewUnique(info);
+}
+
+vk::UniqueImageView Image2D::CreateLayerView(uint32_t layer) const {
+    vk::ImageViewCreateInfo info{};
+    info.image = m_image;
+    info.viewType = vk::ImageViewType::e2D;
+    info.format = m_spec.format;
+    info.subresourceRange = vk::ImageSubresourceRange{m_spec.aspect_flags, 0, 1, layer, 1};
+    return VkContext::GetLogicalDevice().device.createImageViewUnique(info);
+}
+
 void Image2D::DestroyImage() {
     if (m_image != VK_NULL_HANDLE && m_owns_image) {
         vmaDestroyImage(VkContext::GetAllocator(), m_image, m_allocation);
@@ -255,7 +319,7 @@ void Image2D::TransitionImageLayout(vk::ImageLayout old_layout,
     barrier.subresourceRange.baseMipLevel = mip_level;
     barrier.subresourceRange.baseArrayLayer = 0;
     barrier.subresourceRange.levelCount = level_count;
-    barrier.subresourceRange.layerCount = 1;
+    barrier.subresourceRange.layerCount = m_spec.array_layers;
 
     buf.pipelineBarrier(src_stage, dst_stage, {}, {}, {}, barrier);
 
@@ -285,72 +349,20 @@ size_t Image2D::GetAllocationSize() {
     return alloc_info.size;
 }
 
-void Image2D::TransitionImageLayout(vk::ImageLayout old_layout,
-                                    vk::ImageLayout new_layout,
-                                    vk::CommandBuffer buf, unsigned mip_level,
-                                    unsigned level_count) {
-    vk::PipelineStageFlags src_stage = vk::PipelineStageFlagBits::eNone;
-    vk::PipelineStageFlags dst_stage = vk::PipelineStageFlagBits::eNone;
-    vk::AccessFlags src_access;
-    vk::AccessFlags dst_access;
-
-    if (old_layout == vk::ImageLayout::eUndefined && new_layout ==
-        vk::ImageLayout::eTransferDstOptimal) {
-        // Don't have to wait on anything for this transition
-        src_access = vk::AccessFlagBits::eNone;
-        src_stage = vk::PipelineStageFlagBits::eTopOfPipe;
-
-        dst_access = vk::AccessFlagBits::eTransferWrite;
-        dst_stage = vk::PipelineStageFlagBits::eTransfer;
-    } else if (old_layout == vk::ImageLayout::eTransferDstOptimal && new_layout ==
-        vk::ImageLayout::eShaderReadOnlyOptimal) {
-        // Wait for transfer to occur before transition
-        src_access = vk::AccessFlagBits::eTransferWrite;
-        src_stage = vk::PipelineStageFlagBits::eTransfer;
-
-        dst_access = vk::AccessFlagBits::eShaderRead;
-        dst_stage = vk::PipelineStageFlagBits::eFragmentShader;
-    } else if ((new_layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
-        new_layout == vk::ImageLayout::eDepthAttachmentOptimal)) {
-        src_access = vk::AccessFlagBits::eNone;
-        src_stage = vk::PipelineStageFlagBits::eTopOfPipe;
-
-        dst_access = vk::AccessFlagBits::eDepthStencilAttachmentRead |
-            vk::AccessFlagBits::eDepthStencilAttachmentWrite;
-        dst_stage = vk::PipelineStageFlagBits::eEarlyFragmentTests;
-    } else if (old_layout == vk::ImageLayout::eUndefined && new_layout ==
-        vk::ImageLayout::eColorAttachmentOptimal) {
-        src_access = vk::AccessFlagBits::eNone;
-        src_stage = vk::PipelineStageFlagBits::eTopOfPipe;
-
-        dst_access = vk::AccessFlagBits::eColorAttachmentWrite;
-        dst_stage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-    } else if (old_layout == vk::ImageLayout::eColorAttachmentOptimal && new_layout ==
-        vk::ImageLayout::ePresentSrcKHR) {
-        src_access = vk::AccessFlagBits::eColorAttachmentWrite;
-        src_stage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-
-        dst_access = vk::AccessFlagBits::eNone;
-        dst_stage = vk::PipelineStageFlagBits::eBottomOfPipe;
-    } else {
-        OGFX_ASSERT(false, "Unsupported layout transition");
-    }
-
-    TransitionImageLayout(old_layout, new_layout, src_access, dst_access, src_stage,
-                          dst_stage, buf, mip_level, level_count);
-}
-
 vk::UniqueImageView Image2D::CreateImageView(const Image2D& image,
                                              std::optional<vk::Format> fmt) {
     vk::ImageViewCreateInfo info{};
     info.image = image.m_image;
-    info.viewType = vk::ImageViewType::e2D;
+    const bool array = image.m_spec.array_view || image.m_spec.array_layers > 1;
+    info.viewType = image.m_spec.Is3D() ? vk::ImageViewType::e3D
+                    : array             ? vk::ImageViewType::e2DArray
+                                        : vk::ImageViewType::e2D;
     info.format = fmt.has_value() ? fmt.value() : image.m_spec.format;
     info.subresourceRange.aspectMask = image.m_spec.aspect_flags;
     info.subresourceRange.baseMipLevel = 0;
     info.subresourceRange.baseArrayLayer = 0;
     info.subresourceRange.levelCount = image.m_spec.mip_levels;
-    info.subresourceRange.layerCount = 1;
+    info.subresourceRange.layerCount = image.m_spec.array_layers;
 
     return VkContext::GetLogicalDevice().device.createImageViewUnique(info);
 }

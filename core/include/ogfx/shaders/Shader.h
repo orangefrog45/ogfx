@@ -20,6 +20,7 @@ namespace ogfx {
         Shader& AddStage(vk::ShaderStageFlagBits shader_stage_flags,
                          std::span<const char> spv_data,
                          std::string entry_point = "main");
+        // Also binds BindlessDescriptors if the shader uses them
         void Bind(vk::CommandBuffer& cmd);
         void Build();
         [[nodiscard]] vk::PipelineLayout GetPipelineLayout();
@@ -33,11 +34,20 @@ namespace ogfx {
                                std::span<const vk::WriteDescriptorSet> writes);
 
     private:
-        void ReflectPipelineLayout(std::span<char> spv);
+        using ReflectedSets =
+            std::unordered_map<uint32_t, std::vector<vk::DescriptorSetLayoutBinding>>;
+
+        // Adds spv's resources, each stage's module is reflected as they may differ
+        void Reflect(std::span<const char> spv, ReflectedSets& sets);
+        void CreatePipelineLayout(const ReflectedSets& sets);
 
         // (set, binding) pairs
         std::vector<std::pair<uint32_t, uint32_t>> m_bindings;
+        // Indexed by set number
         std::vector<vk::DescriptorSetLayout> m_set_layouts;
+        // Every layout but BindlessDescriptors'
+        std::vector<vk::DescriptorSetLayout> m_owned_set_layouts;
+        bool m_uses_bindless = false;
         std::vector<vk::PushConstantRange> m_push_constant_ranges;
 
         std::vector<vk::ShaderEXT> m_shaders;

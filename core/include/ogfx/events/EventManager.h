@@ -1,9 +1,10 @@
 #pragma once
 
-#include <unordered_map>
+#include <map>
 #include <functional>
 #include <mutex>
 #include <atomic>
+#include <vector>
 
 #include "ogfx/events/EventBase.h"
 #include "otl/Log.h"
@@ -11,6 +12,8 @@
 namespace ogfx {
     using TypeId = uint64_t;
 
+    // Listeners may register and deregister while an event is being dispatched, including from its listeners: one
+    // registered then hears only later events, one deregistered isn't called again
     class EventManager {
     public:
         static void SetInstance(EventManager* p_instance) {
@@ -30,13 +33,26 @@ namespace ogfx {
 
         template<std::derived_from<Event> EventT>
         static void Dispatch(EventT& _event) {
-            uint64_t id = EventT::GetId();
+            auto& self = Get();
+            std::scoped_lock l{self.m_mux};
 
-            std::scoped_lock l{Get().m_mux};
-            auto [first, last] = Get().m_listeners.equal_range(id);
-            for (auto it = first; it != last; ++it) {
-                auto& listener = it->second;
-                reinterpret_cast<EventListenerBase<EventT>*>(&listener)->OnEvent(_event);
+            // Gathered first, as listeners registered from here on aren't called for this event
+            std::vector<EventListenerBase<Event>*> listeners;
+            auto [first, last] = self.m_listeners.equal_range(EventT::GetId());
+            for (auto it = first; it != last; ++it)
+                listeners.push_back(&it->second);
+
+            self.m_dispatch_depth++;
+            for (auto* p_listener : listeners) {
+                // Cleared when deregistered during a dispatch
+                if (auto& on_event = reinterpret_cast<EventListenerBase<EventT>*>(p_listener)->OnEvent)
+                    on_event(_event);
+            }
+
+            if (--self.m_dispatch_depth == 0) {
+                for (auto it : self.m_pending_erase)
+                    self.m_listeners.erase(it);
+                self.m_pending_erase.clear();
             }
         }
 
@@ -59,8 +75,16 @@ namespace ogfx {
             if (!listener.m_registered) return;
 
             listener.m_registered = false;
-            std::scoped_lock l{Get().m_mux};
-            Get().m_listeners.erase(listener.m_reg);
+            auto& self = Get();
+            std::scoped_lock l{self.m_mux};
+
+            // A dispatch may hold a pointer to it, so it's erased once the outermost one ends
+            if (self.m_dispatch_depth > 0) {
+                listener.m_reg->second.OnEvent = nullptr;
+                self.m_pending_erase.push_back(listener.m_reg);
+            } else {
+                self.m_listeners.erase(listener.m_reg);
+            }
         }
 
     private:
@@ -68,9 +92,13 @@ namespace ogfx {
 
         inline static EventManager* mp_instance = nullptr;
 
-        std::unordered_multimap<TypeId, EventListenerBase<Event>> m_listeners{};
+        // Iterators to its elements stay valid as others are added and removed, so listeners can keep theirs
+        std::multimap<TypeId, EventListenerBase<Event>> m_listeners{};
+        std::vector<std::multimap<TypeId, EventListenerBase<Event>>::iterator> m_pending_erase;
+        int m_dispatch_depth = 0;
 
-        std::mutex m_mux{};
+        // Recursive, so listeners can register, deregister and dispatch from the dispatching thread
+        std::recursive_mutex m_mux{};
         std::atomic_uint64_t m_id = 0;
     };
 }

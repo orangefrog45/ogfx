@@ -10,7 +10,30 @@ add_library(ogfx-core STATIC
         src/Window.cpp
         src/Gui.cpp
         src/shaders/Shader.cpp
+        src/resources/BindlessDescriptors.cpp
+        src/text/MsdfFont.cpp
+        src/canvas/Canvas.cpp
 )
+
+# Built-in shaders, compiled to SPIR-V arrays in generated headers
+find_program(OGFX_GLSLANG_VALIDATOR glslangValidator HINTS $ENV{VULKAN_SDK}/Bin REQUIRED)
+set(OGFX_SHADER_HEADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+
+function(ogfx_embed_shader source stage define name)
+    set(output ${OGFX_SHADER_HEADER_DIR}/ogfx/shaders/${name}.h)
+    add_custom_command(
+            OUTPUT ${output}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${OGFX_SHADER_HEADER_DIR}/ogfx/shaders
+            COMMAND ${OGFX_GLSLANG_VALIDATOR} -V --target-env vulkan1.3 -S ${stage} -D${define}
+                    --vn ${name} -o ${output} ${CMAKE_CURRENT_SOURCE_DIR}/${source}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source}
+            VERBATIM
+    )
+    target_sources(ogfx-core PRIVATE ${output})
+endfunction()
+
+ogfx_embed_shader(shaders/Canvas.glsl vert CANVAS_VERTEX k_canvas_vertex)
+ogfx_embed_shader(shaders/Canvas.glsl frag CANVAS_FRAGMENT k_canvas_fragment)
 
 add_library(imgui STATIC
         ../extern/imgui/imgui.cpp
@@ -33,6 +56,7 @@ target_compile_definitions(imgui PRIVATE IMGUI_IMPL_VULKAN_USE_VOLK)
 
 target_include_directories(ogfx-core PRIVATE
         ${ogfx-core_include_dirs}
+        ${OGFX_SHADER_HEADER_DIR}
 )
 
 target_link_libraries(ogfx-core PUBLIC

@@ -1,7 +1,7 @@
 #pragma once
 #include <functional>
 #include <limits>
-#include <unordered_map>
+#include <map>
 
 #include "otl/String.h"
 #include "ogfx/util/Log.h"
@@ -36,7 +36,7 @@ namespace ogfx {
         inline static constexpr uint64_t INVALID_ID = std::numeric_limits<
             uint64_t>::max();
 
-        std::unordered_multimap<uint64_t, EventListenerBase<Event>>::iterator m_reg;
+        std::multimap<uint64_t, EventListenerBase<Event>>::iterator m_reg;
         bool m_registered = false;
     };
 }

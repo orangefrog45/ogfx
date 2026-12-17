@@ -32,6 +32,29 @@ void Buffer::Create(vk::DeviceSize size, vk::BufferUsageFlags usage, bool mapped
     m_size = size;
 }
 
+void Buffer::CreateReadback(vk::DeviceSize size, vk::BufferUsageFlags usage) {
+    OGFX_ASSERT(!m_buffer);
+    OGFX_ASSERT(size > 0);
+
+    vk::BufferCreateInfo buffer_info{};
+    buffer_info.size = size;
+    buffer_info.usage = usage;
+    buffer_info.sharingMode = vk::SharingMode::eExclusive;
+
+    auto buf_info = static_cast<VkBufferCreateInfo>(buffer_info);
+    VmaAllocationCreateInfo alloc_info{};
+    alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    alloc_info.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+
+    VmaAllocationInfo allocation_info{};
+    OGFX_VK_CHECK(
+        vmaCreateBuffer(VkContext::GetAllocator(), &buf_info, &alloc_info,
+            reinterpret_cast<VkBuffer*>(&m_buffer), &m_allocation, &allocation_info));
+
+    mp_mapped = allocation_info.pMappedData;
+    m_size = size;
+}
+
 Buffer Buffer::From(const void* host_data, vk::DeviceSize size,
                     vk::BufferUsageFlags usage) {
     Buffer buffer;
@@ -80,4 +103,14 @@ vk::WriteDescriptorSet Buffer::GetWriteDescriptorSet(
     write_descriptor.dstBinding = binding;
 
     return write_descriptor;
+}
+
+void Buffer::Read(void* data, vk::DeviceSize size, vk::DeviceSize offset) const {
+    OGFX_ASSERT(mp_mapped);
+    OGFX_ASSERT(offset + size <= m_size);
+
+    // No-op if the memory is host coherent
+    OGFX_VK_CHECK(
+        vmaInvalidateAllocation(VkContext::GetAllocator(), m_allocation, offset, size));
+    std::memcpy(data, static_cast<const std::byte*>(mp_mapped) + offset, size);
 }

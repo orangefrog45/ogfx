@@ -42,6 +42,8 @@ namespace ogfx {
         }
 
         void Create(vk::DeviceSize size, vk::BufferUsageFlags usage, bool mapped);
+        // Host-mapped and cached for the CPU to read what the GPU wrote, see Read
+        void CreateReadback(vk::DeviceSize size, vk::BufferUsageFlags usage);
 
         // Creates a host-mapped buffer initialized with size bytes from host_data
         [[nodiscard]] static Buffer From(const void* host_data, vk::DeviceSize size, vk::BufferUsageFlags usage);
@@ -50,6 +52,9 @@ namespace ogfx {
 
         // Copies size bytes from data into the buffer at offset
         void Write(const void* data, vk::DeviceSize size, vk::DeviceSize offset = 0);
+        // Copies size bytes at offset into data. The GPU's writes must have finished and been made
+        // visible to the host
+        void Read(void* data, vk::DeviceSize size, vk::DeviceSize offset = 0) const;
 
         [[nodiscard]] vk::DescriptorBufferInfo GetDescriptorInfo(
             vk::DeviceSize offset = 0,
@@ -61,6 +66,11 @@ namespace ogfx {
 
         [[nodiscard]] vk::Buffer GetBuffer() const noexcept {
             return m_buffer;
+        }
+
+        // Needs eShaderDeviceAddress usage
+        [[nodiscard]] vk::DeviceAddress GetDeviceAddress() const {
+            return VkContext::GetLogicalDevice().device.getBufferAddress({m_buffer});
         }
 
         [[nodiscard]] vk::DeviceSize GetSize() const noexcept {

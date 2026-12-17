@@ -84,6 +84,10 @@ namespace ogfx {
     struct PhysicalDevice {
         vk::PhysicalDevice device;
         vkb::PhysicalDevice vkb_device;
+        // VK_KHR_ray_query and VK_KHR_acceleration_structure are enabled, they're optional
+        bool supports_ray_query = false;
+        // fillModeNonSolid is enabled, so polygons can be drawn as lines
+        bool supports_wireframe = false;
     };
 
     class VkContext {
@@ -99,6 +103,10 @@ namespace ogfx {
                 s_instance = new VkContext();
             }
             return *s_instance;
+        }
+
+        static void SetLoaderOverride(PFN_vkGetInstanceProcAddr loader) {
+            Get().m_loader_override = loader;
         }
 
         static void CreateInstance(const char* app_name) {
@@ -173,6 +181,7 @@ namespace ogfx {
         void ICleanup();
 
         uint64_t m_current_frame_idx = 0;
+        PFN_vkGetInstanceProcAddr m_loader_override = nullptr;
 
         vk::Instance m_instance;
         vkb::Instance m_vkb_instance;

@@ -16,6 +16,14 @@ endif ()
 add_subdirectory(extern/glfw)
 add_subdirectory(extern/spirv-cross)
 
+set(MSDFGEN_CORE_ONLY ON CACHE BOOL "" FORCE)
+set(MSDFGEN_BUILD_STANDALONE OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_USE_VCPKG OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_USE_SKIA OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_INSTALL OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_DYNAMIC_RUNTIME ON CACHE BOOL "" FORCE)
+add_subdirectory(extern/msdfgen)
+
 set(ogfx-core_include_dirs
         ${CMAKE_CURRENT_LIST_DIR}/core/include
         ${CMAKE_CURRENT_LIST_DIR}/extern/vk-bootstrap/src
@@ -40,6 +48,7 @@ set(ogfx-core-libs
         otl
         ${Vulkan_LIBRARIES}
         spirv-cross-cpp
+        msdfgen::msdfgen-core
         CACHE STRING "" FORCE
 )
 
